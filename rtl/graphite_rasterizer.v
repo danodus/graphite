@@ -277,6 +277,8 @@ module graphite_rasterizer #(
     wire scanner_inside = scanner_valid && (scan_x >= min_x) && (scan_x <= max_x) &&
                           !E01[31] && !E12[31] && !E20[31];
 
+    // Vertical edge sums are also the turn-around lookahead, so they stay
+    // as their own adders. A horizontal step reuses one add/sub below.
     wire signed [31:0] next_E01_y = E01 + step_e01_y;
     wire signed [31:0] next_E12_y = E12 + step_e12_y;
     wire signed [31:0] next_E20_y = E20 + step_e20_y;
@@ -289,9 +291,46 @@ module graphite_rasterizer #(
     
     wire smart_turn_around = turn_around && !any_edge_overtakes;
 
+    wire go_right = (scan_dir == 2'sd1);
     wire scan_step_down = (scan_dir == 2'sd1  && scan_x >= max_x) ||
                           (scan_dir == -2'sd1 && scan_x <= min_x) ||
                           smart_turn_around;
+
+    // One adder per plane. Down and right add; left subtracts. Building both
+    // directions as acc+dy and acc+(dx or -dx) elaborates two adders and a
+    // negation, and the scanner only commits one of them per cycle.
+    function automatic signed [31:0] plane_step(
+        input signed [31:0] acc,
+        input signed [31:0] d_down,
+        input signed [31:0] d_horiz,
+        input down,
+        input right
+    );
+        reg sub;
+        reg [31:0] delta;
+        reg [31:0] term;
+        begin
+            // acc + (delta ^ sub) + sub is a single add/sub. A separate
+            // negation, or both acc+d and acc-d, each become their own adder.
+            sub   = !down && !right;
+            delta = down ? d_down : d_horiz;
+            term  = delta ^ {32{sub}};
+            plane_step = acc + term + sub;
+        end
+    endfunction
+
+    wire signed [31:0] next_E01_x = plane_step(E01, step_e01_x, step_e01_x, 1'b0, go_right);
+    wire signed [31:0] next_E12_x = plane_step(E12, step_e12_x, step_e12_x, 1'b0, go_right);
+    wire signed [31:0] next_E20_x = plane_step(E20, step_e20_x, step_e20_x, 1'b0, go_right);
+    wire signed [31:0] next_w  = plane_step(acc_w_inv, dw_dy,  dw_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_s  = plane_step(acc_s,     ds_dy,  ds_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_t  = plane_step(acc_t,     dt_dy,  dt_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_r  = plane_step(acc_r,     dr_dy,  dr_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_g  = plane_step(acc_g,     dg_dy,  dg_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_b  = plane_step(acc_b,     db_dy,  db_dx,  scan_step_down, go_right);
+    wire signed [31:0] next_su = plane_step(acc_su,    dsu_dy, dsu_dx, scan_step_down, go_right);
+    wire signed [31:0] next_sv = plane_step(acc_sv,    dsv_dy, dsv_dx, scan_step_down, go_right);
+    wire signed [31:0] next_sz = plane_step(acc_sz,    dsz_dy, dsz_dx, scan_step_down, go_right);
 
     wire signed [31:0] scanner_zinv = acc_w_inv >>> 12; 
     wire signed [31:0] scanner_s_w  = acc_s >>> 2;      
@@ -303,19 +342,6 @@ module graphite_rasterizer #(
     wire signed [31:0] scanner_su_w = acc_su >>> 2;
     wire signed [31:0] scanner_sv_w = acc_sv >>> 2;
     wire signed [31:0] scanner_sz_w = acc_sz >>> 4;
-
-    wire signed [31:0] next_r_down  = acc_r + dr_dy;
-    wire signed [31:0] next_g_down  = acc_g + dg_dy;
-    wire signed [31:0] next_b_down  = acc_b + db_dy;
-    wire signed [31:0] next_r_horiz = acc_r + ((scan_dir == 2'sd1) ? dr_dx : -dr_dx);
-    wire signed [31:0] next_g_horiz = acc_g + ((scan_dir == 2'sd1) ? dg_dx : -dg_dx);
-    wire signed [31:0] next_b_horiz = acc_b + ((scan_dir == 2'sd1) ? db_dx : -db_dx);
-    wire signed [31:0] next_su_down  = acc_su + dsu_dy;
-    wire signed [31:0] next_sv_down  = acc_sv + dsv_dy;
-    wire signed [31:0] next_sz_down  = acc_sz + dsz_dy;
-    wire signed [31:0] next_su_horiz = acc_su + ((scan_dir == 2'sd1) ? dsu_dx : -dsu_dx);
-    wire signed [31:0] next_sv_horiz = acc_sv + ((scan_dir == 2'sd1) ? dsv_dx : -dsv_dx);
-    wire signed [31:0] next_sz_horiz = acc_sz + ((scan_dir == 2'sd1) ? dsz_dx : -dsz_dx);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -372,35 +398,35 @@ module graphite_rasterizer #(
                     scan_y   <= scan_y + 1'b1;
                     hit_inside_this_row <= 1'b0;
                     scan_dir <= -scan_dir;
-                    E01 <= E01 + step_e01_y;
-                    E12 <= E12 + step_e12_y;
-                    E20 <= E20 + step_e20_y;
-                    acc_w_inv <= acc_w_inv + dw_dy;
-                    acc_s <= acc_s + ds_dy;
-                    acc_t <= acc_t + dt_dy;
-                    acc_r <= next_r_down;
-                    acc_g <= next_g_down;
-                    acc_b <= next_b_down;
-                    acc_su <= next_su_down;
-                    acc_sv <= next_sv_down;
-                    acc_sz <= next_sz_down;
+                    E01 <= next_E01_y;
+                    E12 <= next_E12_y;
+                    E20 <= next_E20_y;
+                    acc_w_inv <= next_w;
+                    acc_s <= next_s;
+                    acc_t <= next_t;
+                    acc_r <= next_r;
+                    acc_g <= next_g;
+                    acc_b <= next_b;
+                    acc_su <= next_su;
+                    acc_sv <= next_sv;
+                    acc_sz <= next_sz;
                     if (scan_y + 1'b1 > max_y || scan_y + 1'b1 >= viewport_height)
                         scan_active <= 1'b0;
                 end else begin
                     if (scanner_inside) hit_inside_this_row <= 1'b1;
-                    scan_x <= scan_x + ((scan_dir == 2'sd1) ? 16'd1 : -16'd1);
-                    E01 <= E01 + ((scan_dir == 2'sd1) ? step_e01_x : -step_e01_x);
-                    E12 <= E12 + ((scan_dir == 2'sd1) ? step_e12_x : -step_e12_x);
-                    E20 <= E20 + ((scan_dir == 2'sd1) ? step_e20_x : -step_e20_x);
-                    acc_w_inv <= acc_w_inv + ((scan_dir == 2'sd1) ? dw_dx : -dw_dx);
-                    acc_s <= acc_s + ((scan_dir == 2'sd1) ? ds_dx : -ds_dx);
-                    acc_t <= acc_t + ((scan_dir == 2'sd1) ? dt_dx : -dt_dx);
-                    acc_r <= next_r_horiz;
-                    acc_g <= next_g_horiz;
-                    acc_b <= next_b_horiz;
-                    acc_su <= next_su_horiz;
-                    acc_sv <= next_sv_horiz;
-                    acc_sz <= next_sz_horiz;
+                    scan_x <= scan_x + (go_right ? 16'd1 : -16'd1);
+                    E01 <= next_E01_x;
+                    E12 <= next_E12_x;
+                    E20 <= next_E20_x;
+                    acc_w_inv <= next_w;
+                    acc_s <= next_s;
+                    acc_t <= next_t;
+                    acc_r <= next_r;
+                    acc_g <= next_g;
+                    acc_b <= next_b;
+                    acc_su <= next_su;
+                    acc_sv <= next_sv;
+                    acc_sz <= next_sz;
                 end
             end
         end
