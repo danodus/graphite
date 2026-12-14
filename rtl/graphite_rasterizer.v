@@ -128,9 +128,10 @@ module graphite_rasterizer #(
                 16'd256:  row = {16'd0, py} << 8;
                 16'd512:  row = {16'd0, py} << 9;
                 16'd1024: row = {16'd0, py} << 10;
-                default:  row = (zoom_i == 2'd2) ? ({16'd0, py} * (FB_WIDTH / 4)) :
-                                 (zoom_i == 2'd1) ? ({16'd0, py} * (FB_WIDTH / 2)) :
-                                                    ({16'd0, py} * FB_WIDTH);
+                // Zoom is 0 (native), 1 (half) or 2 (quarter). Scaling the
+                // native row by the constant width and shifting by zoom keeps
+                // one constant multiply instead of three and a wide mux.
+                default:  row = ({16'd0, py} * FB_WIDTH) >> zoom_i;
             endcase
             pixel_addr = row + {16'd0, px};
         end
@@ -734,6 +735,14 @@ module graphite_rasterizer #(
     reg [31:0] p_r5_shadow_addr;
     reg [31:0] albedo_hold;
 
+    // The framebuffer and Z-buffer use the same pixel offset in several
+    // places. Share the address arithmetic so only one copy is synthesized.
+    wire [31:0] p5_pixel_off = pixel_addr(p_r5_x, p_r5_y);
+    wire [31:0] p5_fb_addr   = fb_base + p5_pixel_off;
+    wire [31:0] p5_zb_addr   = depth_base + p5_pixel_off;
+    wire [31:0] p3_pixel_off = pixel_addr(p_r3_x, p_r3_y);
+    wire [31:0] p3_zb_addr   = depth_base + p3_pixel_off;
+
     wire p4_accept = p_r4_valid && p_r4_inside && z_pass && !mult_stall;
 
     always @(posedge clk or negedge rst_n) begin
@@ -835,7 +844,7 @@ module graphite_rasterizer #(
                 fb_fresh  <= 1'b0;
             end else if (hold_for_blend) begin
                 fb_rd_req  <= 1'b1;
-                fb_rd_addr <= fb_base + pixel_addr(p_r5_x, p_r5_y);
+                fb_rd_addr <= p5_fb_addr;
             end else begin
                 if (fb_rd_ack && fb_rd_req) begin
                     latched_fb <= fb_rd_data;
@@ -906,14 +915,14 @@ module graphite_rasterizer #(
             fb_wdata <= 32'd0;
         end else if (ce) begin
             if (blend_done) begin
-                fb_addr  <= fb_base + pixel_addr(p_r5_x, p_r5_y);
+                fb_addr  <= p5_fb_addr;
                 fb_wdata <= {8'b0, fb_r, fb_g, fb_b};
                 fb_req   <= 1'b1;
             end else if (hold_for_blend) begin
                 fb_req   <= 1'b0;
             end else if (!mem_stall) begin
                 if (p_r5_valid && !shadow_extra && !blend_extra && !depth_only && !alpha_reject) begin
-                    fb_addr  <= fb_base + pixel_addr(p_r5_x, p_r5_y);
+                    fb_addr  <= p5_fb_addr;
                     fb_wdata <= {8'b0, fb_r, fb_g, fb_b};
                     fb_req   <= 1'b1;
                 end else begin
@@ -939,7 +948,7 @@ module graphite_rasterizer #(
                 zb_req <= 1'b0;
                 zb_we  <= 1'b0;
             end else if (blend_done && enable_depth_test) begin
-                zb_addr  <= depth_base + pixel_addr(p_r5_x, p_r5_y);
+                zb_addr  <= p5_zb_addr;
                 zb_wdata <= p_r5_depth_16;
                 zb_we    <= 1'b1;
                 zb_req   <= 1'b1;
@@ -952,13 +961,13 @@ module graphite_rasterizer #(
             end else if (!mem_stall) begin
                 if (p_r5_valid && enable_depth_test && !shadow_extra && !blend_extra && !alpha_reject) begin
                     // Stage 6 Write
-                    zb_addr  <= depth_base + pixel_addr(p_r5_x, p_r5_y);
+                    zb_addr  <= p5_zb_addr;
                     zb_wdata <= p_r5_depth_16;
                     zb_we    <= 1'b1;
                     zb_req   <= 1'b1;
                 end else if (p_r3_valid && p_r3_inside && !zb_collision && !mult_stall) begin
                     // Stage 3 Read
-                    zb_addr  <= depth_base + pixel_addr(p_r3_x, p_r3_y);
+                    zb_addr  <= p3_zb_addr;
                     zb_wdata <= 16'd0;
                     zb_we    <= 1'b0;
                     zb_req   <= 1'b1;
