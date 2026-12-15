@@ -745,6 +745,9 @@ module graphite_rasterizer #(
 
     wire p4_accept = p_r4_valid && p_r4_inside && z_pass && !mult_stall;
 
+    reg [31:0] latched_tex_rdata;
+    wire [31:0] current_tex_data = latched_tex_rdata;    
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             p_r5_valid <= 1'b0;
@@ -812,7 +815,6 @@ module graphite_rasterizer #(
     end
 
     // Latched texture sample. Visible the cycle after tex_ack (see tex_fresh).
-    reg [31:0] latched_tex_rdata;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             latched_tex_rdata <= 32'd0;
@@ -828,7 +830,6 @@ module graphite_rasterizer #(
             end
         end
     end
-    wire [31:0] current_tex_data = latched_tex_rdata;
 
     // Destination color for a partial-alpha texel. Same ack timing as a texture read.
     reg [15:0] latched_fb;
