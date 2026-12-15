@@ -14,6 +14,10 @@ module graphite_command_processor #(
     input  wire logic reset_i,
     input  wire logic ce_i,
     input  wire logic vram_ack_i,
+    // High on the cycle the current VRAM address is accepted. Clear posts
+    // the next word on that edge so it is on the bus while ready returns.
+    // A memory that completes in the request cycle ties this high.
+    input  wire logic vram_accept_i = 1'b1,
     input  wire logic [1:0] zoom_i,
 
     input  wire logic cmd_axis_tvalid_i,
@@ -34,6 +38,9 @@ module graphite_command_processor #(
     output logic [3:0] core_vram_mask_o,
     output logic [31:0] core_vram_addr_o,
     output logic [15:0] core_vram_data_out_o,
+    // This beat is the first word of a cache line the clear will finish.
+    // The cache may install that line without reading it from SDRAM.
+    output logic core_vram_line_o,
 
     output logic signed [15:0] v0_x_o, v0_y_o, v1_x_o, v1_y_o, v2_x_o, v2_y_o,
     output logic sign_o,
@@ -189,7 +196,6 @@ module graphite_command_processor #(
     endfunction
 
     logic core_vram_sel, core_vram_wr;
-    logic [3:0] core_vram_mask;
     logic [31:0] core_vram_addr;
     logic [15:0] core_vram_data_out;
 
@@ -256,9 +262,32 @@ module graphite_command_processor #(
 
     assign core_vram_sel_o = core_vram_sel;
     assign core_vram_wr_o = core_vram_wr;
-    assign core_vram_mask_o = core_vram_mask;
     assign core_vram_addr_o = core_vram_addr;
     assign core_vram_data_out_o = core_vram_data_out;
+
+    // 256-byte cache line, and each pixel is one halfword address.
+    localparam [31:0] CLEAR_LINE_PIXELS = 32'd128;
+
+    logic [31:0] clear_end;
+
+    wire clearing = (state == CLEAR_FB0) || (state == CLEAR_DEPTH0);
+    // Two pixels when they share a 32-bit word and both sit inside the region.
+    wire clear_pair = clearing && !core_vram_addr[0] &&
+                      ((core_vram_addr + 32'd2) <= clear_end);
+    wire [31:0] clear_step = clear_pair ? 32'd2 : 32'd1;
+    wire [31:0] clear_left = clear_end - core_vram_addr;
+    // The beat at the start of a line, with a whole line still to write.
+    wire clear_line = clear_pair && (core_vram_addr[6:0] == 7'd0) &&
+                      (clear_left >= CLEAR_LINE_PIXELS);
+
+    wire [31:0] clear_base = cmd_axis_tdata_i[16] ? depth_address
+                                                   : (fb_address + back_rel_address);
+    wire [31:0] clear_pixels = cmd_axis_tdata_i[16] ? viewport_pixels : screen_pixels;
+
+    assign core_vram_mask_o = clear_pair ? 4'hF :
+                              clearing ? (core_vram_addr[0] ? 4'b1100 : 4'b0011) :
+                              4'b0;
+    assign core_vram_line_o = clear_line;
 
     always_ff @(posedge clk) begin
         if (reset_i) begin
@@ -290,7 +319,10 @@ module graphite_command_processor #(
             is_dither            <= 1'b0;
             is_alpha_blend       <= 1'b0;
             raster_start_o    <= 1'b0;
-        end else if (ce_i && (!core_vram_sel || vram_ack_i)) begin
+            clear_end         <= 32'd0;
+        // A clear beat is posted on accept. Waiting for ready as well would
+        // hold the address on the ready cycle, and the cache ignores that.
+        end else if (ce_i && (!core_vram_sel || vram_ack_i || (clearing && vram_accept_i))) begin
             raster_start_o <= 1'b0;
             // Apply a zoom change only while idle, so a triangle in flight
             // keeps the stride it started with. Texture base moves only when
@@ -467,13 +499,17 @@ module graphite_command_processor #(
                         state <= WAIT_COMMAND;
                     end
                     OP_CLEAR: begin
-                        core_vram_addr     <= (cmd_axis_tdata_i[16] == 0) ? (fb_address + back_rel_address) : depth_address;
-                        core_vram_data_out <= cmd_axis_tdata_i[15:0];
-                        clear_o            <= 1'b1;
-                        core_vram_mask     <= 4'hF;
-                        core_vram_sel      <= 1'b1;
-                        core_vram_wr       <= 1'b1;
-                        state              <= (cmd_axis_tdata_i[16] == 0) ? CLEAR_FB0 : CLEAR_DEPTH0;
+                        if (clear_pixels == 32'd0) begin
+                            state <= WAIT_COMMAND;
+                        end else begin
+                            core_vram_addr     <= clear_base;
+                            core_vram_data_out <= cmd_axis_tdata_i[15:0];
+                            clear_end          <= clear_base + clear_pixels;
+                            clear_o            <= 1'b1;
+                            core_vram_sel      <= 1'b1;
+                            core_vram_wr       <= 1'b1;
+                            state              <= cmd_axis_tdata_i[16] ? CLEAR_DEPTH0 : CLEAR_FB0;
+                        end
                     end
                     OP_DRAW: begin
                         is_textured            <= cmd_axis_tdata_i[0];
@@ -601,25 +637,16 @@ module graphite_command_processor #(
                     state <= WAIT_COMMAND;
             end
 
-            CLEAR_FB0: begin
-                if (core_vram_addr < fb_address + back_rel_address + screen_pixels - 1)
-                    core_vram_addr <= core_vram_addr + 1;
-                else begin
-                    clear_o       <= 1'b0;
-                    core_vram_sel <= 1'b0;
-                    core_vram_wr  <= 1'b0;
-                    state         <= WAIT_COMMAND;
-                end
-            end
-
-            CLEAR_DEPTH0: begin
-                if (core_vram_addr < depth_address + viewport_pixels - 1)
-                    core_vram_addr <= core_vram_addr + 1;
-                else begin
-                    clear_o       <= 1'b0;
-                    core_vram_sel <= 1'b0;
-                    core_vram_wr  <= 1'b0;
-                    state         <= WAIT_COMMAND;
+            CLEAR_FB0, CLEAR_DEPTH0: begin
+                if (vram_accept_i) begin
+                    if ((core_vram_addr + clear_step) >= clear_end) begin
+                        clear_o       <= 1'b0;
+                        core_vram_sel <= 1'b0;
+                        core_vram_wr  <= 1'b0;
+                        state         <= WAIT_COMMAND;
+                    end else begin
+                        core_vram_addr <= core_vram_addr + clear_step;
+                    end
                 end
             end
             endcase

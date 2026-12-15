@@ -910,6 +910,9 @@ int main(int argc, char** argv, char** env) {
         if (top->vram_addr_o < VRAM_SIZE) {
             if (top->vram_sel_o && top->vram_wr_o) {
                 vram_data[top->vram_addr_o] = top->vram_data_out_o;
+                // Clear stores one color in both pixels of an aligned word.
+                if (top->vram_mask_o == 0xF && (top->vram_addr_o + 1) < VRAM_SIZE)
+                    vram_data[top->vram_addr_o + 1] = top->vram_data_out_o;
             }
             top->vram_data_in_i = vram_data[top->vram_addr_o];
         } else {

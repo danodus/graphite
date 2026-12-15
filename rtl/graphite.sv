@@ -30,6 +30,12 @@ module graphite #(
     // Request acknowledge. A read's data is valid on this cycle. A write
     // completes on the edge with this high.
     input  wire logic        vram_ack_i,
+    // High the cycle the current address is accepted. Clear uses it to
+    // present the next word while ready is delivered. Tie high when the
+    // memory completes a write in the same cycle it is requested.
+    input  wire logic        vram_accept_i = 1'b1,
+    // High on a clear beat that starts a cache line the clear will finish.
+    output      logic        vram_line_o,
 
     input  wire logic vsync_i,
     output      logic swap_o,
@@ -45,6 +51,7 @@ module graphite #(
     logic [3:0] core_vram_mask;
     logic [31:0] core_vram_addr;
     logic [15:0] core_vram_data_out;
+    logic core_vram_line;
 
     logic raster_vram_sel, raster_vram_wr;
     logic [3:0] raster_vram_mask;
@@ -78,6 +85,7 @@ module graphite #(
         .reset_i(reset_i),
         .ce_i(ce_i),
         .vram_ack_i(vram_ack_i),
+        .vram_accept_i(vram_accept_i),
         .zoom_i(zoom_i),
         .cmd_axis_tvalid_i(cmd_axis_tvalid_i),
         .cmd_axis_tready_o(cmd_axis_tready_o),
@@ -94,6 +102,7 @@ module graphite #(
         .core_vram_mask_o(core_vram_mask),
         .core_vram_addr_o(core_vram_addr),
         .core_vram_data_out_o(core_vram_data_out),
+        .core_vram_line_o(core_vram_line),
         .v0_x_o(v0_x), .v0_y_o(v0_y), .v1_x_o(v1_x), .v1_y_o(v1_y), .v2_x_o(v2_x), .v2_y_o(v2_y),
         .sign_o(sign),
         .start_w_inv_o(start_w_inv), .start_s_o(start_s), .start_t_o(start_t), .start_r_o(start_r), .start_g_o(start_g), .start_b_o(start_b),
@@ -199,7 +208,7 @@ module graphite #(
     always_comb begin
         raster_vram_sel = 0;
         raster_vram_wr = 0;
-        raster_vram_mask = 4'hF;
+        raster_vram_mask = 4'b0;
         raster_vram_addr = 0;
         raster_vram_data_out = 0;
         zb_ack = 0;
@@ -208,7 +217,8 @@ module graphite #(
         fb_rd_ack = 0;
 
         // Addresses are already absolute. Adding the base here would land on
-        // the cache BRAM's falling-edge setup path.
+        // the cache BRAM's falling-edge setup path. A write mask covers one
+        // halfword: the low bytes when addr[0] is 0, the high bytes otherwise.
         if (zb_req && !zb_we) begin
             raster_vram_sel = 1;
             raster_vram_wr = 0;
@@ -227,12 +237,14 @@ module graphite #(
         end else if (zb_req && zb_we) begin
             raster_vram_sel = 1;
             raster_vram_wr = 1;
+            raster_vram_mask = zb_addr[0] ? 4'b1100 : 4'b0011;
             raster_vram_addr = zb_addr;
             raster_vram_data_out = zb_wdata;
             zb_ack = vram_ack_i;
         end else if (fb_req) begin
             raster_vram_sel = 1;
             raster_vram_wr = 1;
+            raster_vram_mask = fb_addr[0] ? 4'b1100 : 4'b0011;
             raster_vram_addr = fb_addr;
             raster_vram_data_out = fb_wdata_565;
             fb_ack = vram_ack_i;
@@ -246,5 +258,6 @@ module graphite #(
     assign vram_mask_o = raster_vram_sel ? raster_vram_mask : core_vram_mask;
     assign vram_addr_o = raster_vram_sel ? raster_vram_addr : core_vram_addr;
     assign vram_data_out_o = raster_vram_sel ? raster_vram_data_out : core_vram_data_out;
+    assign vram_line_o = !raster_vram_sel && core_vram_line;
 
 endmodule
