@@ -45,6 +45,7 @@ module top(
         .vram_addr_o(vram_addr_o),
         .vram_data_in_i(vram_data_in_i),
         .vram_data_out_o(vram_data_out_o),
+        .vram_ack_i(1'b1),
         .vsync_i(1'b1),
         .swap_o(swap_o),
         .front_addr_o(front_addr_o),

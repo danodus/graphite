@@ -13,6 +13,7 @@ module graphite_command_processor #(
     input  wire logic clk,
     input  wire logic reset_i,
     input  wire logic ce_i,
+    input  wire logic vram_ack_i,
     input  wire logic [1:0] zoom_i,
 
     input  wire logic cmd_axis_tvalid_i,
@@ -289,7 +290,7 @@ module graphite_command_processor #(
             is_dither            <= 1'b0;
             is_alpha_blend       <= 1'b0;
             raster_start_o    <= 1'b0;
-        end else if (ce_i) begin
+        end else if (ce_i && (!core_vram_sel || vram_ack_i)) begin
             raster_start_o <= 1'b0;
             // Apply a zoom change only while idle, so a triangle in flight
             // keeps the stride it started with. Texture base moves only when

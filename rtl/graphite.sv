@@ -27,6 +27,9 @@ module graphite #(
     output      logic [31:0] vram_addr_o,
     input       logic [15:0] vram_data_in_i,
     output      logic [15:0] vram_data_out_o,
+    // Request acknowledge. A read's data is valid on this cycle. A write
+    // completes on the edge with this high.
+    input  wire logic        vram_ack_i,
 
     input  wire logic vsync_i,
     output      logic swap_o,
@@ -74,6 +77,7 @@ module graphite #(
         .clk(clk),
         .reset_i(reset_i),
         .ce_i(ce_i),
+        .vram_ack_i(vram_ack_i),
         .zoom_i(zoom_i),
         .cmd_axis_tvalid_i(cmd_axis_tvalid_i),
         .cmd_axis_tready_o(cmd_axis_tready_o),
@@ -209,29 +213,29 @@ module graphite #(
             raster_vram_sel = 1;
             raster_vram_wr = 0;
             raster_vram_addr = zb_addr;
-            zb_ack = 1;
+            zb_ack = vram_ack_i;
         end else if (tex_req) begin
             raster_vram_sel = 1;
             raster_vram_wr = 0;
             raster_vram_addr = tex_addr;
-            tex_ack = 1;
+            tex_ack = vram_ack_i;
         end else if (fb_rd_req) begin
             raster_vram_sel = 1;
             raster_vram_wr = 0;
             raster_vram_addr = fb_rd_addr;
-            fb_rd_ack = 1;
+            fb_rd_ack = vram_ack_i;
         end else if (zb_req && zb_we) begin
             raster_vram_sel = 1;
             raster_vram_wr = 1;
             raster_vram_addr = zb_addr;
             raster_vram_data_out = zb_wdata;
-            zb_ack = 1;
+            zb_ack = vram_ack_i;
         end else if (fb_req) begin
             raster_vram_sel = 1;
             raster_vram_wr = 1;
             raster_vram_addr = fb_addr;
             raster_vram_data_out = fb_wdata_565;
-            fb_ack = 1;
+            fb_ack = vram_ack_i;
         end
     end
 
