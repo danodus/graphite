@@ -159,23 +159,6 @@ module graphite_rasterizer #(
         endcase
     endfunction
 
-    // Unsigned 8x8. Written as partial products because this Yosys maps every
-    // `*` onto a MULT18X18D, and the iCEPi 25k has 28 of them. The perspective
-    // pair, reciprocal, and color modulate already take 15, so the six alpha
-    // products have to stay in LUTs.
-    function automatic [15:0] mul8(input [7:0] x, input [7:0] y);
-        begin
-            mul8 = {8'b0, x & {8{y[0]}}}
-                 + {7'b0, x & {8{y[1]}}, 1'b0}
-                 + {6'b0, x & {8{y[2]}}, 2'b0}
-                 + {5'b0, x & {8{y[3]}}, 3'b0}
-                 + {4'b0, x & {8{y[4]}}, 4'b0}
-                 + {3'b0, x & {8{y[5]}}, 5'b0}
-                 + {2'b0, x & {8{y[6]}}, 6'b0}
-                 + {1'b0, x & {8{y[7]}}, 7'b0};
-        end
-    endfunction
-
     wire signed [63:0] mult_res1;
     wire signed [63:0] mult_res2;
 
@@ -494,13 +477,18 @@ module graphite_rasterizer #(
     // =========================================================================
     // Pipeline Stage 4 (Perspective Multiply & Depth Test Setup)
     // =========================================================================
-    reg [15:0] p_r4_x, p_r4_y;
+    // p3_pixel_off is computed once at stage 3 and pipelined to stage 5.
+    // p4/p5 only need the low coordinate bits for ordered dither.
+    wire [31:0] p3_pixel_off = pixel_addr(p_r3_x, p_r3_y);
+    reg [1:0] p_r4_x, p_r4_y;
     reg signed [31:0] p_r4_s_w, p_r4_t_w, p_r4_r_w, p_r4_g_w, p_r4_b_w;
     reg signed [31:0] p_r4_su_w, p_r4_sv_w, p_r4_sz_w;
+    reg [31:0] p4_pixel_off;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             p_r4_valid <= 1'b0;
+            p4_pixel_off <= 32'd0;
         end else if (ce) begin
             if (start && !busy) begin
                 p_r4_valid <= 1'b0;
@@ -510,7 +498,8 @@ module graphite_rasterizer #(
                 end else begin
                     p_r4_valid  <= p_r3_valid;
                     p_r4_inside <= p_r3_inside;
-                    p_r4_x      <= p_r3_x;     p_r4_y      <= p_r3_y;
+                    p_r4_x      <= p_r3_x[1:0];     p_r4_y      <= p_r3_y[1:0];
+                    p4_pixel_off <= p3_pixel_off;
                     p_r4_s_w    <= p_r3_s_w;   p_r4_t_w    <= p_r3_t_w;
                     p_r4_r_w    <= p_r3_r_w;   p_r4_g_w    <= p_r3_g_w;   p_r4_b_w    <= p_r3_b_w;
                     p_r4_su_w   <= p_r3_su_w;  p_r4_sv_w   <= p_r3_sv_w;  p_r4_sz_w   <= p_r3_sz_w;
@@ -727,20 +716,19 @@ module graphite_rasterizer #(
     // =========================================================================
     // Pipeline Stage 5 (Early-Z Compare & Texture Fetch)
     // =========================================================================
-    reg [15:0] p_r5_x, p_r5_y;
+    reg [1:0]  p_r5_x, p_r5_y;
     reg [15:0] p_r5_depth_16;
     reg [7:0]  p_r5_clamped_r, p_r5_clamped_g, p_r5_clamped_b;
     reg        p_r5_shadow_inside;
     reg [15:0] p_r5_sz;
     reg [31:0] p_r5_shadow_addr;
     reg [31:0] albedo_hold;
+    reg [31:0] p5_pixel_off;
 
     // The framebuffer and Z-buffer use the same pixel offset in several
     // places. Share the address arithmetic so only one copy is synthesized.
-    wire [31:0] p5_pixel_off = pixel_addr(p_r5_x, p_r5_y);
     wire [31:0] p5_fb_addr   = fb_base + p5_pixel_off;
     wire [31:0] p5_zb_addr   = depth_base + p5_pixel_off;
-    wire [31:0] p3_pixel_off = pixel_addr(p_r3_x, p_r3_y);
     wire [31:0] p3_zb_addr   = depth_base + p3_pixel_off;
 
     wire p4_accept = p_r4_valid && p_r4_inside && z_pass && !mult_stall;
@@ -757,6 +745,7 @@ module graphite_rasterizer #(
             albedo_hold <= 32'd0;
             shadow_extra <= 1'b0;
             blend_extra  <= 1'b0;
+            p5_pixel_off <= 32'd0;
         end else if (ce) begin
             if (start && !busy) begin
                 p_r5_valid <= 1'b0;
@@ -780,6 +769,7 @@ module graphite_rasterizer #(
                 p_r5_valid     <= p4_accept;
                 p_r5_x         <= p_r4_x;
                 p_r5_y         <= p_r4_y;
+                p5_pixel_off   <= p4_pixel_off;
                 p_r5_depth_16  <= test_depth;
                 p_r5_clamped_r <= p4_clamped_r;
                 p_r5_clamped_g <= p4_clamped_g;
@@ -891,14 +881,22 @@ module graphite_rasterizer #(
     wire [7:0] dst_r = {latched_fb[15:11], latched_fb[15:13]};
     wire [7:0] dst_g = {latched_fb[10:5], latched_fb[10:9]};
     wire [7:0] dst_b = {latched_fb[4:0], latched_fb[4:2]};
-    wire [7:0] inv_a = 8'hFF - texel_a;
-    // (src * a + dst * (255 - a)) ; take bits [15:8]. See mul8.
-    wire [16:0] mix_r_w = {1'b0, mul8(out_r, texel_a)} + {1'b0, mul8(dst_r, inv_a)};
-    wire [16:0] mix_g_w = {1'b0, mul8(out_g, texel_a)} + {1'b0, mul8(dst_g, inv_a)};
-    wire [16:0] mix_b_w = {1'b0, mul8(out_b, texel_a)} + {1'b0, mul8(dst_b, inv_a)};
-    wire [7:0] shade_r = blend_done ? mix_r_w[15:8] : out_r;
-    wire [7:0] shade_g = blend_done ? mix_g_w[15:8] : out_g;
-    wire [7:0] shade_b = blend_done ? mix_b_w[15:8] : out_b;
+    // (src * a + dst * (255 - a)) >> 8 = (dst * 255 + a * (src - dst)) >> 8.
+    // This uses one signed 9x9 multiply per channel instead of two 8x8 LUT
+    // multiplies. Now that the duplicate pixel offset multiplier is gone
+    // there are enough DSP blocks for the three channels.
+    wire signed [8:0] mix_diff_r = $signed({1'b0, out_r}) - $signed({1'b0, dst_r});
+    wire signed [8:0] mix_diff_g = $signed({1'b0, out_g}) - $signed({1'b0, dst_g});
+    wire signed [8:0] mix_diff_b = $signed({1'b0, out_b}) - $signed({1'b0, dst_b});
+    wire signed [17:0] mix_prod_r = mix_diff_r * $signed({1'b0, texel_a});
+    wire signed [17:0] mix_prod_g = mix_diff_g * $signed({1'b0, texel_a});
+    wire signed [17:0] mix_prod_b = mix_diff_b * $signed({1'b0, texel_a});
+    wire signed [17:0] mix_sum_r = $signed({2'b0, dst_r, 8'b0}) - $signed({10'b0, dst_r}) + mix_prod_r;
+    wire signed [17:0] mix_sum_g = $signed({2'b0, dst_g, 8'b0}) - $signed({10'b0, dst_g}) + mix_prod_g;
+    wire signed [17:0] mix_sum_b = $signed({2'b0, dst_b, 8'b0}) - $signed({10'b0, dst_b}) + mix_prod_b;
+    wire [7:0] shade_r = blend_done ? mix_sum_r[15:8] : out_r;
+    wire [7:0] shade_g = blend_done ? mix_sum_g[15:8] : out_g;
+    wire [7:0] shade_b = blend_done ? mix_sum_b[15:8] : out_b;
 
     // Ordered dither into the bits RGB565 discards: 3 for R/B, 2 for G.
     wire [3:0] bayer_t = bayer4(p_r5_x[1:0], p_r5_y[1:0]);
